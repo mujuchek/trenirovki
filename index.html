@@ -376,6 +376,65 @@ a.btn{display:flex;align-items:center;justify-content:center;text-decoration:non
 .vlabel{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;font-weight:600}
 .vlabel b{font-family:var(--display);font-size:18px}
 .vlabel input{flex-basis:100%}
+/* ---------- большие и маленькие экраны: фолды, флипы, планшеты, ноутбуки ---------- */
+/* наведение мышью (ноутбук) */
+@media (hover:hover) and (pointer:fine){
+  .set:hover{border-color:var(--text)} .day:hover{border-color:var(--line-strong)}
+  .btn:hover,.wu-link:hover,.weight:hover{filter:brightness(1.06)} .tabbar button:hover{color:var(--text)}
+}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+/* раскрытый фолд, планшет: шире, упражнения в две колонки */
+@media (min-width:720px){
+  .wrap{max-width:900px}
+  .day-body{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 12px;align-items:start}
+  .day-body > :not(.ex){grid-column:1 / -1}
+  .tabbar .wrap{max-width:560px}
+  #timer{max-width:560px}
+}
+/* ноутбук, Chromebook, DeX: вкладки сбоку, упражнения в три колонки, видео рядом с цифрами */
+@media (min-width:1100px){
+  :root{--rail:92px}
+  .wrap{max-width:1180px}
+  .appbar,main{margin-left:var(--rail)}
+  main{padding-bottom:40px}
+  body.has-timer main{padding-bottom:110px}
+  .tabbar{top:0;right:auto;width:var(--rail);border-top:0;border-right:1px solid var(--line);padding:calc(76px + env(safe-area-inset-top)) 0 0}
+  .tabbar .wrap{flex-direction:column;height:auto;gap:4px}
+  .tabbar button{flex:none;height:72px}
+  .tabbar button.on::before{top:16px;bottom:16px;left:-1px;right:auto;width:3px;height:auto}
+  .day-body{grid-template-columns:repeat(3,minmax(0,1fr))}
+  #timer{bottom:20px;left:var(--rail)}
+  body.has-timer #toast{bottom:96px}
+  body[data-view=video] .wrap{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(340px,1fr);gap:0 28px;align-items:start}
+  body[data-view=video] .wrap > *{grid-column:2}
+  body[data-view=video] .wrap > :first-child{grid-column:1 / -1}
+  body[data-view=video] .wrap > .vstage,body[data-view=video] .wrap > .vctrl{grid-column:1}
+  body[data-view=video] .wrap > .vstage{grid-row:2 / span 8;position:sticky;top:90px}
+}
+/* флип на внешнем экране и другие маленькие экраны: компактно, вкладки без подписей */
+@media (max-width:400px) and (max-height:620px){
+  :root{--tabbar:52px}
+  .appbar{padding:calc(6px + env(safe-area-inset-top)) 10px 6px}
+  .logo{width:28px;height:28px}.title{font-size:17px}.sub{display:none}.gear{width:36px;height:36px}
+  main{padding-left:10px;padding-right:10px}
+  .tabbar button{font-size:0;gap:0}
+  .page-title{font-size:24px;margin:2px 0 10px}
+  .card{padding:12px}
+  .set{width:44px;height:44px;font-size:18px}
+  .day-head h2{font-size:22px}
+  #timer{width:calc(100% - 20px)}
+}
+/* фолд «книжкой» на обе половины: колонки по разные стороны сгиба */
+@media (horizontal-viewport-segments:2){
+  .wrap{max-width:none}
+  .day-body{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:calc(env(viewport-segment-left 1 0, 0px) - env(viewport-segment-right 0 0, 0px) + 24px)}
+}
+/* флип «ноутбуком» (полусложен): видео сверху над сгибом, управление снизу */
+@media (vertical-viewport-segments:2){
+  body[data-view=video] .vstage{max-height:calc(env(viewport-segment-bottom 0 0, 50vh) - 90px)}
+  body[data-view=video] .vctrl{margin-top:calc(env(viewport-segment-top 0 1, 0px) - env(viewport-segment-bottom 0 0, 0px) + 10px)}
+}
+
 </style>
 </head>
 <body>
@@ -523,7 +582,7 @@ function loadState(){
   ensureSettings(st);
   return st;
 }
-const DEFAULT_SETTINGS = {theme:'system', accent:'red', timerOn:true, restMain:180, restAcc:90, bar:20, collars:false, plateStyle:'painted', plateBrand:'', capFont:'sys', keepAwake:true, restSound:true};
+const DEFAULT_SETTINGS = {theme:'system', accent:'red', timerOn:true, restMain:180, restAcc:90, bar:20, collars:false, plateStyle:'painted', plateBrand:'', capFont:'sys', keepAwake:true, restSound:true, restNotify:null};
 function ensureSettings(st){ st.settings = Object.assign({}, DEFAULT_SETTINGS, st.settings || {}); }
 function ensureWarmups(st){
   if (!Array.isArray(st.warmups) || !st.warmups.length)
@@ -541,11 +600,30 @@ const ui = {
   importText:'', importName:'', pending:null
 };
 
+// данные для виджета на рабочем столе (только Android-приложение)
+let widgetT = 0;
+function pushWidget(){
+  if (!(window.AndroidBridge && AndroidBridge.updateWidget)) return;
+  clearTimeout(widgetT);
+  widgetT = setTimeout(() => {
+    const plan = currentPlan();
+    let data = null;
+    if (plan && plan.sessions.length) {
+      const di = dayIndex(plan), day = plan.sessions[di], st = sessStats(day);
+      const nx = day.exercises.find(e => e.done.some(d => !d));
+      data = {kicker:`День ${di + 1} из ${plan.sessions.length} · ${plan.name}`, title:day.title, done:st.done, total:st.total,
+        next: nx ? `${nx.name}${nx.weight != null ? ' ' + fmtW(nx.weight) + ' кг' : ''} · ${nx.sets}×${nx.reps}` : ''};
+    }
+    try { AndroidBridge.updateWidget(data ? JSON.stringify(data) : '', state.settings.plateStyle); } catch(e){}
+  }, 300);
+}
 function save(){
+  pushWidget();
   try { localStorage.setItem(KEY, JSON.stringify(state)); }
   catch(e){ toast('Не удалось сохранить данные'); }
 }
 function saveUi(){
+  pushWidget();
   try { localStorage.setItem(UI_KEY, JSON.stringify({planId:ui.planId, dayByPlan:ui.dayByPlan, wu:ui.wu})); } catch(e){}
 }
 
@@ -637,6 +715,13 @@ function applyTheme(){
 if (darkMq && darkMq.addEventListener) darkMq.addEventListener('change', () => { if (state.settings.theme === 'system') applyTheme(); });
 
 const fmtSec = sec => Math.floor(sec/60) + ':' + String(sec%60).padStart(2,'0');
+function notifyHint(){
+  const st = notifyStatus();
+  if (st === 'unsupported') return 'этот браузер не умеет присылать уведомления';
+  if (state.settings.restNotify && st === 'granted') return window.AndroidBridge ? 'даже когда приложение свёрнуто' : 'пока страница открыта в фоне';
+  if (st === 'denied') return 'запрещено в настройках телефона — нажмите, чтобы открыть';
+  return 'приложение попросит разрешение';
+}
 function renderSettings(){
   const s = state.settings;
   const themes = [['system','Как в системе'],['light','Светлая'],['dark','Тёмная']];
@@ -659,6 +744,8 @@ function renderSettings(){
       <div class="set-row ${s.timerOn?'':'off'}"><span>Подсобка<br><span class="muted small">остальные</span></span>${stepper('restAcc')}</div>
       <div class="set-row ${s.timerOn?'':'off'}"><span>Звук в конце отдыха<br><span class="muted small">вместе с вибрацией</span></span>
         <button class="switch ${s.restSound?'on':''}" data-act="soundToggle" role="switch" aria-checked="${s.restSound}" aria-label="Звук в конце отдыха"></button></div>
+      <div class="set-row ${s.timerOn?'':'off'}"><span>Уведомление, когда отдых закончится<br><span class="muted small">${notifyHint()}</span></span>
+        <button class="switch ${s.restNotify?'on':''}" data-act="notifyToggle" role="switch" aria-checked="${!!s.restNotify}" aria-label="Уведомление о конце отдыха"></button></div>
     </div>
     <div class="section-title">Тренировка</div>
     <div class="card" style="padding:2px 16px">
@@ -676,7 +763,7 @@ function renderSettings(){
       <div class="set-row"><span>Замки по 2,5 кг<br><span class="muted small">соревновательные</span></span>
         <button class="switch ${s.collars?'on':''}" data-act="collarsToggle" role="switch" aria-checked="${s.collars}" aria-label="Замки"></button></div>
     </div>
-    <div class="muted small" style="text-align:center;margin-top:22px">TrenoNote · версия 1.33 · работает без интернета</div>`;
+    <div class="muted small" style="text-align:center;margin-top:22px">TrenoNote · версия 1.34 · работает без интернета</div>`;
 }
 
 // ---------- логотип: лесенка блинов из калькулятора, меняется вместе с настройкой «Цветные / Хром» ----------
@@ -703,6 +790,7 @@ function updateBrand(){
 
 function render(){
   updateBrand();
+  document.body.dataset.view = view;
   document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('on', b.dataset.tab===view));
   const gear = document.getElementById('gear'); if (gear) gear.classList.toggle('on', view==='settings');
   const plan = currentPlan();
@@ -977,7 +1065,8 @@ document.addEventListener('click', e => {
     const to = +b.dataset.i, from = dayIndex(plan);
     goDay(plan, to, to > from ? 'enter-next' : to < from ? 'enter-prev' : '');
   }
-  else if (act==='tPlus') { timer.end += 30000; timer.total += 30; timer.fired = false; showTimer(); tick(); }
+  else if (act==='tPlus') { timer.end += 30000; timer.total += 30; timer.fired = false; showTimer(); tick();
+    clearTimeout(timer.endT); timer.endT = setTimeout(tick, timer.end - Date.now() + 50); restNotifyStart(); }
   else if (act==='tStop') stopRest();
   else if (act==='menu') { ui.menu = !ui.menu; render(); }
   else if (act==='openSettings') { view = view==='settings' ? 'plan' : 'settings'; ui.menu = false; render(); window.scrollTo(0,0); }
@@ -996,6 +1085,12 @@ document.addEventListener('click', e => {
   else if (act==='setBar') { state.settings.bar = +b.dataset.v; save(); render(); }
   else if (act==='setPlateStyle') { state.settings.plateStyle = b.dataset.v; save(); render(); }
   else if (act==='collarsToggle') { state.settings.collars = !state.settings.collars; save(); render(); }
+  else if (act==='notifyToggle') {
+    if (state.settings.restNotify) { state.settings.restNotify = false; save(); restNotifyStop(); render(); }
+    else if (notifyStatus() === 'denied' && window.AndroidBridge && AndroidBridge.openNotifySettings) { state.settings.restNotify = false; save(); AndroidBridge.openNotifySettings(); }
+    else if (notifyStatus() === 'granted') { state.settings.restNotify = true; save(); render(); toast('Уведомления включены'); }
+    else askNotify();
+  }
   else if (act==='soundToggle') { state.settings.restSound = !state.settings.restSound; save(); if (state.settings.restSound) { unlockSound(); beep(); } render(); }
   else if (act==='awakeToggle') { state.settings.keepAwake = !state.settings.keepAwake; save(); updateWakeLock(); render(); }
   else if (act==='plates') {
@@ -1226,12 +1321,79 @@ document.addEventListener('visibilitychange', updateWakeLock);
 // браузер даёт держать экран только после действия пользователя — пробуем и при первом нажатии
 document.addEventListener('pointerdown', () => { if (!wakeLock) updateWakeLock(); }, {passive:true});
 
+// ---------- уведомление «Отдых окончен» (приложение свёрнуто) ----------
+// Android-приложение: отсчёт в шторке и будильник через мост. Сайт: системное уведомление, пока страница жива.
+const APP = () => window.AndroidBridge && AndroidBridge.restStart;
+function notifyStatus(){
+  try { if (window.AndroidBridge && AndroidBridge.notifyStatus) return AndroidBridge.notifyStatus(); } catch(e){}
+  if (!('Notification' in window)) return 'unsupported';
+  return Notification.permission === 'default' ? 'prompt' : Notification.permission;
+}
+// попросить разрешение; ответ — в onNotifyPermission
+function askNotify(){
+  if (APP()) { try { AndroidBridge.requestNotify(); } catch(e){} return; }
+  if (!('Notification' in window)) { onNotifyPermission('unsupported'); return; }
+  try { Notification.requestPermission().then(onNotifyPermission, () => onNotifyPermission('denied')); } catch(e) { onNotifyPermission('denied'); }
+}
+window.onNotifyPermission = res => {
+  const ok = res === 'granted';
+  state.settings.restNotify = ok; save();
+  if (ok) toast('Уведомления включены: напомню, когда отдых закончится');
+  else if (res === 'unsupported') toast('Этот браузер не умеет присылать уведомления');
+  else toast('Без разрешения уведомлений не будет — его можно дать в настройках телефона');
+  if (view === 'settings') render();
+};
+function restNotifyStart(){
+  if (!state.settings.restNotify) return;
+  try { if (APP()) AndroidBridge.restStart(timer.end, timer.label || ''); } catch(e){}
+}
+function restNotifyStop(){ try { if (window.AndroidBridge && AndroidBridge.restStop) AndroidBridge.restStop(); } catch(e){} }
+// сайт: страница свёрнута, отдых закончился — системное уведомление через service worker
+function webRestEnd(){
+  if (APP() || !state.settings.restNotify || !document.hidden || !('Notification' in window) || Notification.permission !== 'granted') return;
+  const opts = {body:'Следующий подход' + (timer.label ? ' · ' + timer.label : ''), tag:'rest', renotify:true, vibrate:[250, 120, 250, 120, 250], icon:'icon-192.png', badge:'icon-192.png'};
+  try {
+    if (navigator.serviceWorker && navigator.serviceWorker.ready) navigator.serviceWorker.ready.then(r => r.showNotification('Отдых окончен', opts)).catch(() => new Notification('Отдых окончен', opts));
+    else new Notification('Отдых окончен', opts);
+  } catch(e){}
+}
+
+// ---------- клавиатура (ноутбук, Chromebook, DeX) ----------
+// ← → — день, пробел — отметить следующий подход, Esc — закрыть окно или таймер, 1–5 — вкладки
+document.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const t = e.target, tag = t && t.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
+  if (e.key === 'Escape') { if (ui.sheet) closeSheet(); else stopRest(); return; }
+  const tabs = ['plan', 'warmup', 'video', 'notes', 'import'];
+  if (/^[1-5]$/.test(e.key)) { view = tabs[+e.key - 1]; ui.menu = false; render(); window.scrollTo(0, 0); return; }
+  if (view !== 'plan' || ui.sheet) return;
+  const plan = currentPlan(); if (!plan) return;
+  const di = dayIndex(plan);
+  if (e.key === 'ArrowRight' && di < plan.sessions.length - 1) { e.preventDefault(); goDay(plan, di + 1, 'enter-next'); }
+  else if (e.key === 'ArrowLeft' && di > 0) { e.preventDefault(); goDay(plan, di - 1, 'enter-prev'); }
+  else if (e.key === ' ' && tag !== 'BUTTON') {
+    e.preventDefault();
+    const day = plan.sessions[di];
+    for (const ex of day.exercises) { const i = ex.done.findIndex(d => !d);
+      if (i >= 0) { const btn = document.querySelector(`[data-act=set][data-ex="${ex.id}"][data-i="${i}"]`); if (btn) btn.click(); break; } }
+  }
+});
+
 // ---------- таймер отдыха ----------
 const timer = {end:0, total:0, label:'', iv:null, hide:null, fired:false};
 function startRest(sec, label){
   timer.end = Date.now() + sec*1000; timer.total = sec; timer.label = label; timer.fired = false;
   showTimer(); tick();
   clearInterval(timer.iv); timer.iv = setInterval(tick, 250);
+  // в свёрнутой вкладке интервалы замедляются — отдельный таймер ровно на конец отдыха
+  clearTimeout(timer.endT); timer.endT = setTimeout(tick, sec * 1000 + 50);
+  // первый отдых: один раз спрашиваем разрешение на уведомление о конце отдыха
+  if (state.settings.restNotify === null && notifyStatus() !== 'unsupported') {
+    state.settings.restNotify = false; save();
+    setTimeout(askNotify, 600);
+  }
+  restNotifyStart();
 }
 function showTimer(){
   clearTimeout(timer.hide);
@@ -1252,12 +1414,14 @@ function tick(){
     document.getElementById('tLbl').textContent = 'Отдых окончен — следующий подход';
     try { if (navigator.vibrate) navigator.vibrate([250, 120, 250, 120, 250]); } catch(e){}
     if (state.settings.restSound) beep();
+    webRestEnd();
     clearInterval(timer.iv); timer.iv = null;
     timer.hide = setTimeout(stopRest, 10000);
   }
 }
 function stopRest(){
-  clearInterval(timer.iv); timer.iv = null; clearTimeout(timer.hide);
+  clearInterval(timer.iv); timer.iv = null; clearTimeout(timer.hide); clearTimeout(timer.endT);
+  restNotifyStop();
   const el = document.getElementById('timer');
   if (el) el.className = '';
   document.body.classList.remove('has-timer');
@@ -1669,6 +1833,7 @@ document.addEventListener('input', e => {
 
 save();
 applyTheme();
+pushWidget();
 render();
 
 // офлайн-режим и установка как приложения (работает, когда страница открыта по ссылке https)
