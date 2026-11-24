@@ -78,7 +78,8 @@ svg{display:block}
   padding:calc(10px + env(safe-area-inset-top)) 16px 10px;
 }
 .brand{display:flex;align-items:center;gap:12px}
-.logo{width:36px;height:36px;border-radius:6px;background:var(--acc);color:var(--acc-ink);display:grid;place-items:center;flex:none}
+.logo{width:36px;height:36px;border-radius:7px;background:#17181B;overflow:hidden;flex:none}
+.logo svg{width:100%;height:100%;display:block}
 .gear{margin-left:auto;width:44px;height:44px;border:1px solid var(--line-strong);border-radius:6px;background:transparent;display:grid;place-items:center;flex:none;color:var(--text)}
 .gear.on{background:var(--inv-bg);border-color:var(--inv-line);color:var(--inv-fg)}
 .title{font-family:var(--display);font-size:21px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;line-height:1.1}
@@ -380,9 +381,7 @@ a.btn{display:flex;align-items:center;justify-content:center;text-decoration:non
 <body>
 <header class="appbar">
   <div class="wrap brand">
-    <div class="logo">
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 7v10M18 7v10M3 9.5v5M21 9.5v5M6 12h12"/></svg>
-    </div>
+    <div class="logo" id="brandLogo" aria-hidden="true"></div>
     <div style="min-width:0">
       <div class="title">TrenoNote</div>
       <div class="sub" id="sub"></div>
@@ -677,10 +676,33 @@ function renderSettings(){
       <div class="set-row"><span>Замки по 2,5 кг<br><span class="muted small">соревновательные</span></span>
         <button class="switch ${s.collars?'on':''}" data-act="collarsToggle" role="switch" aria-checked="${s.collars}" aria-label="Замки"></button></div>
     </div>
-    <div class="muted small" style="text-align:center;margin-top:22px">TrenoNote · версия 1.32 · работает без интернета</div>`;
+    <div class="muted small" style="text-align:center;margin-top:22px">TrenoNote · версия 1.33 · работает без интернета</div>`;
+}
+
+// ---------- логотип: лесенка блинов из калькулятора, меняется вместе с настройкой «Цветные / Хром» ----------
+let brandKey = '';
+function brandMark(){
+  const pl = [25, 25, 20, 15, 10, 5].map(kg => PLATES.find(p => p.kg === kg));
+  return barDrawing(pl, false, {K:.2, T:1.15})
+    .replace(/<text[\s\S]*?<\/text>/g, '').replace(/<ellipse[^>]*filter="url\(#blur\)"[^>]*\/>/g, '')
+    .replace(/ role="img" aria-label="[^"]*"/, '').replace(/viewBox="[^"]*"/, 'viewBox="10 0 500 500"');
+}
+function updateBrand(){
+  const style = state.settings.plateStyle;
+  if (brandKey === style) return;
+  brandKey = style;
+  const svg = brandMark();
+  const el = document.getElementById('brandLogo'); if (el) el.innerHTML = svg;
+  // значок во вкладке браузера — тот же знак на графитовой плитке
+  const fav = svg.replace(/^<svg /, '<svg xmlns="http://www.w3.org/2000/svg" ').replace(/(<svg[^>]*>)/, '$1<rect x="10" y="0" width="500" height="500" rx="110" fill="#17181B"/>');
+  let link = document.querySelector('link[rel=icon]');
+  if (link) { link.setAttribute('href', 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(fav)); link.setAttribute('type', 'image/svg+xml'); }
+  // иконка Android-приложения: цветная или хромированная
+  try { if (window.AndroidBridge && AndroidBridge.setIconStyle) AndroidBridge.setIconStyle(style); } catch(e){}
 }
 
 function render(){
+  updateBrand();
   document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('on', b.dataset.tab===view));
   const gear = document.getElementById('gear'); if (gear) gear.classList.toggle('on', view==='settings');
   const plan = currentPlan();
