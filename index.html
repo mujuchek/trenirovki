@@ -222,6 +222,8 @@ textarea{resize:none;line-height:1.45}
 /* ---------- разминка ---------- */
 .seg{display:flex;border-bottom:1px solid var(--line);margin:0 0 14px}
 .seg button{flex:1;min-width:0;border:0;background:none;position:relative;min-height:44px;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 6px}
+.seg.more{overflow-x:auto;scrollbar-width:none}
+.seg.more button{flex:1 0 108px;max-width:180px}
 .seg button.on{color:var(--text)}
 .seg button.on::after{content:'';position:absolute;left:8px;right:8px;bottom:-1px;height:3px;background:var(--acc)}
 .title-input{border:0!important;background:none;padding:0;border-radius:0;font-family:var(--display);font-size:24px;font-weight:600;text-transform:uppercase;letter-spacing:.02em;min-height:44px}
@@ -584,9 +586,13 @@ function loadState(){
 }
 const DEFAULT_SETTINGS = {theme:'system', accent:'red', timerOn:true, restMain:180, restAcc:90, bar:20, collars:false, plateStyle:'painted', plateBrand:'', capFont:'sys', keepAwake:true, restSound:true, restNotify:null};
 function ensureSettings(st){ st.settings = Object.assign({}, DEFAULT_SETTINGS, st.settings || {}); }
+const BASE_WARMUPS = 3;
+function newWarmup(n){
+  return {id:uid(), title:'Разминка '+n, items:[], video:null};
+}
 function ensureWarmups(st){
-  if (!Array.isArray(st.warmups) || !st.warmups.length)
-    st.warmups = [1,2,3].map(n=>({id:uid(), title:'Разминка '+n, items:[], video:null}));
+  if (!Array.isArray(st.warmups)) st.warmups = [];
+  while (st.warmups.length < BASE_WARMUPS) st.warmups.push(newWarmup(st.warmups.length + 1));
 }
 function loadUi(){
   try { return JSON.parse(localStorage.getItem(UI_KEY)) || {}; } catch(e){ return {}; }
@@ -601,22 +607,56 @@ const ui = {
 };
 
 // данные для виджета на рабочем столе (только Android-приложение)
-let widgetT = 0;
-function pushWidget(){
-  if (!(window.AndroidBridge && AndroidBridge.updateWidget)) return;
-  clearTimeout(widgetT);
-  widgetT = setTimeout(() => {
-    const plan = currentPlan();
-    let data = null;
-    if (plan && plan.sessions.length) {
-      const di = dayIndex(plan), day = plan.sessions[di], st = sessStats(day);
-      const nx = day.exercises.find(e => e.done.some(d => !d));
-      data = {kicker:`День ${di + 1} из ${plan.sessions.length} · ${plan.name}`, title:day.title, done:st.done, total:st.total,
-        next: nx ? `${nx.name}${nx.weight != null ? ' ' + fmtW(nx.weight) + ' кг' : ''} · ${nx.sets}×${nx.reps}` : ''};
-    }
-    try { AndroidBridge.updateWidget(data ? JSON.stringify(data) : '', state.settings.plateStyle); } catch(e){}
-  }, 300);
+function widgetData(){
+  const plan = currentPlan();
+  if (!plan || !plan.sessions.length) return null;
+  const di = dayIndex(plan), day = plan.sessions[di], st = sessStats(day), s = state.settings;
+  const steps = [];
+  for (const ex of day.exercises) {
+    const weight = ex.weight != null ? fmtW(ex.weight) + ' кг · ' : '';
+    ex.done.forEach((done,i) => {
+      if (!done) steps.push({id:ex.id, i, name:ex.name, weight, reps:ex.reps, sets:ex.sets,
+        rest:s.timerOn ? (ex.weight != null ? s.restMain : s.restAcc) : 0});
+    });
+  }
+  return {plan:plan.id, day:di, kicker:`День ${di+1} · ${day.title}`, done:st.done, total:st.total,
+    notify:!!s.restNotify, steps};
 }
+
+function pushWidget(ack = ''){
+  if (!window.AndroidBridge || !AndroidBridge.syncWidget) return;
+  const data = widgetData();
+  AndroidBridge.syncWidget(data ? JSON.stringify(data) : '', ack);
+}
+
+// Повторное применение безопасно, даже если процесс закрылся до подтверждения.
+window.syncWidgetSets = function(){
+  if (!window.AndroidBridge || !AndroidBridge.pendingWidget) return;
+  const raw = AndroidBridge.pendingWidget();
+  if (!raw) return;
+  const d = JSON.parse(raw), plan = state.plans.find(p => p.id === d.plan);
+  const day = plan && plan.sessions[d.day];
+  let last;
+  for (const step of d.steps.slice(0,d.cursor)) {
+    const ex = day && day.exercises.find(e => e.id === step.id);
+    if (!ex || step.i >= ex.done.length) continue;
+    ex.done[step.i] = true;
+    last = step;
+  }
+  try { localStorage.setItem(KEY, JSON.stringify(state)); }
+  catch(e){ toast('Не удалось сохранить подходы'); return; }
+  pushWidget(d.token);
+  if (!last) return;
+  ui.lastSet = last.id + ':' + last.i;
+  stopRest();
+  if (d.end > Date.now()) {
+    timer.end = d.end; timer.total = last.rest; timer.label = last.name; timer.fired = false;
+    showTimer(); tick(); restNotifyStart();
+  }
+  if (plan === currentPlan() && dayIndex(plan) === d.day && sessStats(day).complete)
+    toast('Тренировка выполнена');
+  render();
+};
 function save(){
   pushWidget();
   try { localStorage.setItem(KEY, JSON.stringify(state)); }
@@ -763,7 +803,7 @@ function renderSettings(){
       <div class="set-row"><span>Замки по 2,5 кг<br><span class="muted small">соревновательные</span></span>
         <button class="switch ${s.collars?'on':''}" data-act="collarsToggle" role="switch" aria-checked="${s.collars}" aria-label="Замки"></button></div>
     </div>
-    <div class="muted small" style="text-align:center;margin-top:22px">TrenoNote · версия 1.34 · работает без интернета</div>`;
+    <div class="muted small" style="text-align:center;margin-top:22px">TrenoNote · версия 1.36 · работает без интернета</div>`;
 }
 
 // ---------- логотип: лесенка блинов из калькулятора, меняется вместе с настройкой «Цветные / Хром» ----------
@@ -818,7 +858,15 @@ function render(){
   ui.lastSet = null;
   ui.dayAnim = '';
   ui.justDone = false;
-  if (view==='warmup') attachVideos(keep);
+  if (view==='warmup') {
+    const active = app.querySelector('.seg.more .on');
+    if (active) {
+      const strip = active.parentElement;
+      strip.scrollLeft = active.getBoundingClientRect().left - strip.getBoundingClientRect().left
+        - (strip.clientWidth - active.clientWidth) / 2;
+    }
+    attachVideos(keep);
+  }
   if (view==='video') mountVideo(); else if (typeof VS !== 'undefined' && VS.el && !VS.tracking && !VS.exporting) VS.el.pause();
 }
 
@@ -849,11 +897,15 @@ function renderWarmup(){
       <button class="x-btn" data-act="wuDel" data-id="${w.id}" data-item="${x.id}" aria-label="Удалить">${IC.x}</button>
     </div>`).join('');
   return `
-    <h1 class="page-title">Разминка</h1>
-    <div class="seg">${seg}</div>
+    <div class="row" style="justify-content:space-between">
+      <h1 class="page-title">Разминка</h1>
+      <button class="link-btn" data-act="wuNew" aria-label="Добавить разминку">${IC.plus} Добавить</button>
+    </div>
+    <div class="seg${state.warmups.length>BASE_WARMUPS?' more':''}">${seg}</div>
     <div class="card">
       <input class="title-input" data-wutitle="${w.id}" value="${esc(w.title)}" aria-label="Название разминки" enterkeyhint="done">
       ${video}
+      ${i>=BASE_WARMUPS?`<button class="link-btn" style="color:var(--danger);margin-top:8px" data-act="wuRemove" data-id="${w.id}">Удалить разминку</button>`:''}
     </div>
     <div class="section-title" style="display:flex;justify-content:space-between">
       <span>Допы</span>${w.items.length?`<span>${done}/${w.items.length}</span>`:''}
@@ -1104,6 +1156,26 @@ document.addEventListener('click', e => {
   }
   else if (act==='pct' && ui.sheet) { ui.sheet.w = +b.dataset.w; renderSheet(); }
   else if (act==='closeSheet') closeSheet();
+  else if (act==='wuNew') {
+    let n = state.warmups.length + 1;
+    while (state.warmups.some(w=>w.title==='Разминка '+n)) n++;
+    ui.wu = state.warmups.push(newWarmup(n)) - 1;
+    save(); saveUi(); render();
+    const title = document.querySelector('[data-wutitle]');
+    title.focus(); title.select();
+  }
+  else if (act==='wuRemove') {
+    const i = state.warmups.findIndex(w=>w.id===b.dataset.id);
+    if (i < BASE_WARMUPS) return;
+    const w = state.warmups[i];
+    if (!confirm(`Удалить «${w.title}» вместе с видео и упражнениями?`)) return;
+    state.warmups.splice(i,1);
+    ui.wu = Math.min(i, state.warmups.length-1);
+    save(); saveUi(); render();
+    if (ui.videoUrls[w.id]) URL.revokeObjectURL(ui.videoUrls[w.id]);
+    delete ui.videoUrls[w.id]; delete ui.speed[w.id];
+    VDB.del(w.id).catch(()=>{});
+  }
   else if (act==='goWu' || act==='wu') {
     ui.wu = +b.dataset.i; saveUi(); view = 'warmup'; render();
     if (act==='goWu') window.scrollTo(0,0);
@@ -1802,7 +1874,13 @@ document.addEventListener('change', e => {
   if (e.target.dataset && e.target.dataset.wufile && e.target.files[0]) saveVideo(e.target.dataset.wufile, e.target.files[0]);
   if (e.target.dataset && e.target.dataset.wutitle) {
     const w = state.warmups.find(x=>x.id===e.target.dataset.wutitle);
-    if (w) { w.title = e.target.value.trim() || w.title; save(); render(); }
+    if (w) {
+      w.title = e.target.value.trim() || w.title;
+      e.target.value = w.title;
+      const active = document.querySelector('.seg .on');
+      if (active) active.textContent = w.title;
+      save();
+    }
   }
   if (e.target.id==='importFile' && e.target.files[0]) {
     const reader = new FileReader();
@@ -1813,7 +1891,7 @@ document.addEventListener('change', e => {
         if (!confirm('Заменить текущие данные копией из файла?')) return;
         state = data; if (!Array.isArray(state.notes)) state.notes = [];
         ensureWarmups(state); ensureSettings(state); applyTheme();
-        ui.planId = null; save(); saveUi(); view = 'plan'; render(); toast('Копия загружена');
+        ui.planId = null; ui.wu = 0; save(); saveUi(); view = 'plan'; render(); toast('Копия загружена');
       } catch(err) { toast('Это не файл копии'); }
     };
     reader.readAsText(e.target.files[0]);
@@ -1831,9 +1909,9 @@ document.addEventListener('input', e => {
   if (e.target.id==='plateBrand') { state.settings.plateBrand = e.target.value; save(); }
 });
 
+window.syncWidgetSets();
 save();
 applyTheme();
-pushWidget();
 render();
 
 // офлайн-режим и установка как приложения (работает, когда страница открыта по ссылке https)
@@ -1853,6 +1931,7 @@ if (typeof window!=='undefined' && !window.AndroidBridge && typeof location!=='u
 try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch(e){}
 </script>
 <script src="vendor/mp4-muxer.js"></script>
+<script src="vendor/reader.js"></script>
 <script src="video.js"></script>
 <script src="table.js"></script>
 </body>

@@ -112,6 +112,9 @@ function renderVideoView(){
 function mountVideo(){
   const slot = document.getElementById('vslot');
   if (!slot || !VS.el) return;
+  if (VS.exporting) {
+    document.querySelectorAll('#app button,#app input').forEach(el => el.disabled = true);
+  }
   slot.appendChild(VS.el);
   slot.appendChild(VS.overlay);
   VS.acc = getComputedStyle(document.documentElement).getPropertyValue('--acc').trim() || '#D22B1F';
@@ -138,6 +141,7 @@ const fmtClock = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padS
 
 function openVideo(file){
   resetVideo(false);
+  VS.file = file;
   VS.url = URL.createObjectURL(file);
   VS.name = (file.name || 'video').replace(/\.[^.]+$/, '');
   const v = document.createElement('video');
@@ -155,6 +159,7 @@ function openVideo(file){
   v.addEventListener('error', () => { toast('Это видео не открывается'); resetVideo(true); }, {once:true});
   const toVideo = e => { const r = c.getBoundingClientRect(); return {x:(e.clientX - r.left) / r.width * VS.vw, y:(e.clientY - r.top) / r.height * VS.vh}; };
   c.addEventListener('pointerdown', e => {
+    if (VS.exporting) return;
     if (VS.track && VS.showPlates && VS.sprite) {
       const q = toVideo(e), b = picRect(1);
       if (q.x >= b.x && q.x <= b.x + b.w && q.y >= b.y && q.y <= b.y + b.h) {
@@ -192,7 +197,7 @@ function resetVideo(rerender){
   cancelAnimationFrame(VS.raf);
   if (VS.el) { VS.el.pause(); VS.el.removeAttribute('src'); VS.el.load(); }
   if (VS.url) URL.revokeObjectURL(VS.url);
-  Object.assign(VS, {url:null, el:null, overlay:null, vw:0, vh:0, dur:0, center:null, tap:null, autoOk:false, radius:0, track:null, reps:null, tracking:false, progress:0, exporting:false, exported:null, exportError:''});
+  Object.assign(VS, {file:null, url:null, el:null, overlay:null, vw:0, vh:0, dur:0, center:null, tap:null, autoOk:false, radius:0, track:null, reps:null, tracking:false, progress:0, exporting:false, exported:null, exportError:''});
   if (rerender) render();
 }
 
@@ -743,7 +748,17 @@ function appFontFaces(){
 // даже если телефон во время сохранения притормаживает. Запасной способ — запись холста (MediaRecorder).
 async function exportVideo(){
   if (VS.exporting) return;
-  VS.exporting = true; VS.exported = null; render();
+  VS.el.pause();
+  VS.exporting = true; VS.exported = null; VS.exportError = ''; render();
+  try {
+    await saveVideoExport();
+  } catch(e) {
+    VS.exportError = 'Ошибка сохранения: ' + e.message;
+  } finally {
+    VS.exporting = false; render();
+  }
+}
+async function saveVideoExport(){
   if (VS.showPlates) { await ensureSprite(); while (VS.spriteBusy) await new Promise(r => setTimeout(r, 50)); }
   const k = Math.min(1, 1280 / Math.max(VS.vw, VS.vh));
   const out = document.createElement('canvas');
@@ -761,137 +776,291 @@ async function exportVideo(){
   VS.exportError = '';
   if (res) await saveBlob(res.blob, `${(VS.name || 'podhod').replace(/[^\w.-]+/g, '_')}-traektoriya.${res.ext}`);
   else VS.exportError = 'Не получилось записать видео. ' + (why.join('; ') || 'причина неизвестна') + '. Пришлите, пожалуйста, скриншот этого сообщения.';
-  VS.exporting = false; render();
 }
-// Кадр видео на холст для записи. Телефон иногда не успевает отдать кадр во время проигрывания:
-// рисование молча ничего не делает или даёт чёрный кадр. Раньше на холсте тогда оставался прошлый кадр
-// с траекторией и картинкой, и полупрозрачное накладывалось второй раз — видео мигало.
-// Теперь холст очищается, а пустой или резко потемневший кадр заменяется последним нормальным.
-function videoFramePainter(out, ctx){
-  const W = out.width, H = out.height;
-  const probe = document.createElement('canvas'); probe.width = probe.height = 24;
-  const pc = probe.getContext('2d', {willReadFrequently:true});
-  const keep = document.createElement('canvas'); keep.width = W; keep.height = H;
-  const kc = keep.getContext('2d');
-  let base = null, have = false;
-  const painter = () => {
-    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
-    try { ctx.drawImage(VS.el, 0, 0, W, H); } catch(e) {}
-    pc.clearRect(0, 0, 24, 24); pc.drawImage(out, 0, 0, 24, 24);
-    const d = pc.getImageData(0, 0, 24, 24).data; let y = 0;
-    for (let i = 0; i < d.length; i += 4) y += d[i] * .299 + d[i + 1] * .587 + d[i + 2] * .114;
-    y /= 576;
-    if (have && base > 10 && y < base * .4) { ctx.drawImage(keep, 0, 0); painter.bad++; return; }
-    base = base === null ? y : base * .85 + y * .15;
-    kc.drawImage(out, 0, 0); have = true;
-  };
-  painter.bad = 0;
-  return painter;
+// Timeline is independent of playback, wall time and how quickly the device can encode.
+// Uniform intervals across the entire clip also give the last MP4 sample a real duration.
+function exportClock(seconds, fps) {
+  if (!Number.isFinite(seconds) || seconds <= 0) throw new Error('Не удалось определить длину видео');
+  const count = Math.max(1, Math.round(seconds * fps));
+  const us = i => Math.round(i * seconds * 1e6 / count);
+  return {count, us, duration:i => us(i + 1) - us(i)};
 }
-// проиграть видео с начала и вызвать onFrame(t) для каждого показанного кадра;
-// если onFrame вернёт false — остановиться
-function playFrames(onFrame, rate){
-  const v = VS.el;
-  return new Promise(async resolve => {
-    v.pause();
-    await new Promise(r => { v.addEventListener('seeked', r, {once:true}); v.currentTime = 0; });
-    let done = false;
-    const finish = () => { if (done) return; done = true; v.pause(); v.playbackRate = 1; resolve(); };
-    const step = (now, meta) => {
-      if (done) return;
-      const t = meta ? meta.mediaTime : v.currentTime;
-      let go = true;
-      try { go = onFrame(t) !== false; } catch(e) { go = false; }
-      const bar = document.getElementById('vexp'); if (bar) bar.style.width = Math.round(t / VS.dur * 100) + '%';
-      if (!go || v.ended || t >= VS.dur - .03) return finish();
-      if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(step); else requestAnimationFrame(() => step(0, null));
+
+async function sourceReader(file) {
+  if (!file || typeof TrenoReader === 'undefined' || typeof VideoDecoder === 'undefined') return null;
+  const {Input, BlobSource, MP4, QTFF, MATROSKA, VideoSampleSink} = TrenoReader;
+  const input = new Input({source:new BlobSource(file), formats:[MP4, QTFF, MATROSKA]});
+  try {
+    const track = await input.getPrimaryVideoTrack();
+    if (!track || !await track.canDecode()) throw new Error('Нет декодера');
+    const {averagePacketRate} = await track.computePacketStats(90);
+    // Keep 24/25 fps and reduce 50/60 fps to 25/30 instead of uneven frame skips.
+    const fps = [24,25,30,50,60].find(f => Math.abs(f - averagePacketRate) < .25);
+    return {input, sink:new VideoSampleSink(track), fps:fps > 30 ? fps / 2 : fps || 30};
+  } catch(e) {
+    input.dispose();
+    return null;
+  }
+}
+
+// Keep only the two surrounding samples. The path and the picture use the SAME
+// source timestamp, including when a 60 fps input is reduced to 30 fps.
+async function decodedFrames(reader, clock, emit) {
+  let prev = null, i = 0;
+  try {
+    for await (const sample of reader.sink.samples()) {
+      try {
+        if (prev) {
+          const midpoint = (prev.timestamp + sample.timestamp) / 2;
+          while (i < clock.count && clock.us(i) / 1e6 < midpoint) await emit(i++, prev);
+        }
+      } catch(e) { sample.close(); throw e; }
+      if (prev) prev.close();
+      prev = sample;
+    }
+    if (!prev || prev.timestamp + prev.duration < VS.dur - .25)
+      throw new Error('Не удалось прочитать видео до конца');
+    while (i < clock.count) await emit(i++, prev);
+  } finally { if (prev) prev.close(); }
+}
+
+function seekFrame(v, t) {
+  return new Promise((resolve, reject) => {
+    const finish = () => {
+      clearTimeout(timer);
+      v.removeEventListener('seeked', finish);
+      v.removeEventListener('error', finish);
+      if (v.error || v.seeking || v.readyState < 2) reject(new Error('Кадр недоступен'));
+      else resolve();
     };
-    v.addEventListener('ended', finish, {once:true});
-    v.playbackRate = rate;
-    v.play().then(() => { if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(step); else step(0, null); }).catch(finish);
+    const timer = setTimeout(finish, 10000);
+    v.addEventListener('seeked', finish);
+    v.addEventListener('error', finish);
+    v.currentTime = t;
   });
 }
-// MP4 кадр за кадром (WebCodecs + mp4-muxer). Ошибку бросает с понятной причиной.
-async function encodeMp4(out, ctx){
-  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') throw new Error('браузер не умеет кодировать видео (нет WebCodecs)');
-  if (typeof Mp4Muxer === 'undefined') throw new Error('не загрузился модуль MP4');
-  const W = out.width, H = out.height, k = W / VS.vw;
-  let cfg = null, codec = null;
-  for (const [c, str] of [['avc', 'avc1.640028'], ['avc', 'avc1.4d0028'], ['avc', 'avc1.42001f'], ['avc', 'avc1.42002a'], ['vp9', 'vp09.00.40.08']]) {
-    const conf = {codec:str, width:W, height:H, bitrate:6e6, framerate:30};
-    if (c === 'avc') conf.avc = {format:'avc'};
-    try { const r = await VideoEncoder.isConfigSupported(conf); if (r.supported) { cfg = r.config; codec = c; break; } } catch(e) {}
-  }
-  if (!cfg) throw new Error(`кодек H.264 не поддерживается для ${W}×${H}`);
-  const muxer = new Mp4Muxer.Muxer({target:new Mp4Muxer.ArrayBufferTarget(), video:{codec, width:W, height:H},
-    fastStart:'in-memory', firstTimestampBehavior:'offset'});
-  let err = null, n = 0, last = -1, mode = 'canvas';
-  const enc = new VideoEncoder({output:(chunk, meta) => { try { muxer.addVideoChunk(chunk, meta); } catch(e) { err = err || e; } }, error:e => { err = err || e; }});
-  enc.configure(cfg);
-  // кадр для кодировщика: прямо из холста, а если браузер так не умеет (бывает в Safari) — из пикселей
-  const makeFrame = ts => {
-    if (mode === 'canvas') {
-      try { return new VideoFrame(out, {timestamp:ts}); } catch(e) { mode = 'rgba'; }
+
+async function encodeMp4(out, ctx) {
+  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined' || typeof Mp4Muxer === 'undefined')
+    throw new Error('Нет кодировщика MP4');
+  const v = VS.el;
+  v.pause();
+  const reader = await sourceReader(VS.file);
+  try {
+    if (reader) {
+      try { return await writeMp4(out, ctx, reader); }
+      catch(e) {
+        if (!e.sourceFailed) throw e;
+      }
     }
-    const img = ctx.getImageData(0, 0, W, H);
-    return new VideoFrame(img.data, {format:'RGBA', codedWidth:W, codedHeight:H, timestamp:ts});
-  };
-  const paint = videoFramePainter(out, ctx);
-  await playFrames(t => {
-    if (err) return false;
-    if (t <= last) return true;
-    last = t;
-    try {
-      paint();
-      drawOverlay(ctx, k, t, true);
-      const vf = makeFrame(Math.round(t * 1e6));
-      enc.encode(vf, {keyFrame:n % 60 === 0});
-      vf.close(); n++;
-    } catch(e) { err = e; return false; }
-    return true;
-  }, .5);
-  if (!err) { try { await enc.flush(); } catch(e) { err = e; } }
-  try { enc.close(); } catch(e) {}
-  if (err) throw new Error((err.message || err.name) + ` (кадров: ${n})`);
-  if (n < 2) throw new Error('видео не проигралось при записи');
-  muxer.finalize();
-  const blob = new Blob([muxer.target.buffer], {type:'video/mp4'});
-  if (blob.size < 1000) throw new Error('получился пустой файл');
-  VS.badFrames = paint.bad;
-  return {blob, ext:'mp4'};
+    // A phone can support a format in <video> but not in VideoDecoder (e.g. HEVC).
+    // Seek on a paused player, so slow devices still produce every output frame.
+    return await writeMp4(out, ctx, null);
+  } finally {
+    if (reader) reader.input.dispose();
+  }
 }
-// запасной способ: запись холста (MediaRecorder)
-async function encodeRecorder(out, ctx){
-  if (typeof MediaRecorder === 'undefined') throw new Error('нет MediaRecorder');
-  if (!out.captureStream) throw new Error('браузер не умеет записывать холст');
+
+async function writeMp4(out, ctx, reader) {
+  const width = out.width, height = out.height, fps = reader ? reader.fps : 30;
+  const clock = exportClock(VS.dur, fps);
+  let cfg, codec;
+  for (const str of ['avc1.42E01F','avc1.42001F','avc1.4D0028','avc1.640028','vp09.00.40.08']) {
+    const conf = {codec:str, width, height, bitrate:6e6, framerate:fps, latencyMode:'quality'};
+    if (str.startsWith('avc')) conf.avc = {format:'avc'};
+    try {
+      if ((await VideoEncoder.isConfigSupported(conf)).supported) {
+        cfg = conf; codec = conf.avc ? 'avc' : 'vp9'; break;
+      }
+    } catch(e) {}
+  }
+  if (!cfg) throw new Error('Кодировщик MP4 недоступен');
+  const muxer = new Mp4Muxer.Muxer({target:new Mp4Muxer.ArrayBufferTarget(),
+    video:{codec,width,height}, fastStart:'in-memory'});
+  let failure, written = 0;
+  const enc = new VideoEncoder({
+    output(chunk, meta) {
+      if (failure) return;
+      try {
+        // Some Android encoders omit duration. Supply it explicitly, even on the last frame.
+        if (chunk.timestamp !== clock.us(written)) throw new Error('Кодировщик пропустил кадр');
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        muxer.addVideoChunkRaw(data, chunk.type, clock.us(written), clock.duration(written), meta);
+        written++;
+      } catch(e) { failure = e; }
+    },
+    error(e) { failure = e; }
+  });
+  const emit = async (i, sample) => {
+    if (failure) throw failure;
+    // Bound queue growth on slower phones instead of dropping frames.
+    while (enc.encodeQueueSize >= 3) {
+      await new Promise(r => setTimeout(r, 4));
+      if (failure) throw failure;
+    }
+    const t = clock.us(i) / 1e6;
+    if (sample) sample.draw(ctx, 0, 0, width, height);
+    else {
+      await seekFrame(VS.el, t);
+      ctx.drawImage(VS.el, 0, 0, width, height);
+    }
+    drawOverlay(ctx, width / VS.vw, sample ? sample.timestamp : t, true);
+    const opts = {timestamp:clock.us(i), duration:clock.duration(i)};
+    let frame;
+    try { frame = new VideoFrame(out, opts); }
+    catch(e) {
+      frame = new VideoFrame(ctx.getImageData(0,0,width,height).data,
+        {...opts,format:'RGBA',codedWidth:width,codedHeight:height});
+    }
+    try { enc.encode(frame, {keyFrame:i % (2 * fps) === 0}); }
+    finally { frame.close(); }
+    const bar = document.getElementById('vexp');
+    if (bar) bar.style.width = Math.round((i + 1) / clock.count * 100) + '%';
+  };
+  try {
+    enc.configure(cfg);
+    if (reader) {
+      try { await decodedFrames(reader, clock, emit); }
+      catch(e) {
+        if (failure || enc.state === 'closed') throw failure || e;
+        throw Object.assign(new Error(e.message), {sourceFailed:true});
+      }
+    } else {
+      for (let i=0; i<clock.count; i++) await emit(i, null);
+    }
+    await enc.flush();
+    if (failure) throw failure;
+    if (written !== clock.count) throw new Error('Записаны не все кадры');
+    muxer.finalize();
+    const blob = new Blob([muxer.target.buffer], {type:'video/mp4'});
+    if (blob.size < 1000) throw new Error('Пустой файл');
+    VS.badFrames = 0;
+    return {blob, ext:'mp4'};
+  } finally { if (enc.state !== 'closed') enc.close(); }
+}
+// Some galleries report the duration of just the first fragment of a MediaRecorder
+// MP4. Write a single sample table (moov before mdat), without recompressing.
+async function flattenRecording(blob, width, height, seconds, rate) {
+  if (typeof TrenoReader === 'undefined' || typeof Mp4Muxer === 'undefined') return blob;
+  const {Input, MP4, BlobSource, EncodedPacketSink} = TrenoReader;
+  const input = new Input({formats:[MP4], source:new BlobSource(blob)});
+  try {
+    const track = await input.getPrimaryVideoTrack();
+    if (!track || await track.getCodec() !== 'avc') throw new Error('Нужен H.264');
+    const decoderConfig = await track.getDecoderConfig();
+    if (!decoderConfig?.description) throw new Error('Нет описания H.264');
+    const sink = new EncodedPacketSink(track);
+    const times = [];
+    for await (const packet of sink.packets(undefined, undefined, {metadataOnly:true})) {
+      if (times.length && packet.timestamp <= times[times.length - 1]) throw new Error('Нестандартный порядок кадров');
+      times.push(packet.timestamp);
+    }
+    if (times.length < 2) throw new Error('Запись прервалась');
+    const duration = times[times.length - 1] - times[0];
+    if (duration * rate < seconds - Math.max(.5, seconds * .1)) throw new Error('Запись прервалась');
+    // Preserve relative spacing for dropped frames, but make the last interval
+    // equal to the penultimate one (mp4-muxer repeats the final stts delta).
+    const interval = seconds / times.length;
+    const span = duration + Math.min(interval * 2 / rate, times[times.length-1] - times[times.length-2]);
+    const regular = [24,25,30].some(fps => Math.abs(times.length - fps * seconds) <= Math.max(1, .02 * times.length));
+    const stamps = times.map((t, i) => {
+      const elapsed = (t - times[0]) * seconds / span;
+      // Suppress scheduling jitter for regular captures. Preserve real gaps.
+      const ideal = i * interval;
+      return Math.round((regular || Math.abs(elapsed - ideal) < interval * .45 ? ideal : elapsed) * 1e6);
+    });
+    if (stamps.some((s, i) => i && s <= stamps[i-1])) throw new Error('Неверные метки времени');
+    stamps.push(Math.round(seconds * 1e6));
+    const muxer = new Mp4Muxer.Muxer({target:new Mp4Muxer.ArrayBufferTarget(),
+      video:{codec:'avc',width,height}, fastStart:'in-memory'});
+    let i = 0;
+    for await (const packet of sink.packets()) {
+      muxer.addVideoChunkRaw(packet.data, packet.type, stamps[i], stamps[i+1]-stamps[i], i ? {} : {decoderConfig});
+      i++;
+    }
+    muxer.finalize();
+    return new Blob([muxer.target.buffer], {type:'video/mp4'});
+  } finally { input.dispose(); }
+}
+
+// Last resort for old WebViews without WebCodecs. Only capture completed draws.
+async function encodeRecorder(out, ctx, normalSpeed = false){
+  if (typeof MediaRecorder === 'undefined' || !out.captureStream) throw new Error('нет MediaRecorder');
   const types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
-  const mime = types.find(t => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t));
+  const mime = types.find(t => MediaRecorder.isTypeSupported(t));
   if (!mime) throw new Error('нет подходящего формата записи');
-  const k = out.width / VS.vw;
-  ctx.drawImage(VS.el, 0, 0, out.width, out.height);          // первый кадр — до старта записи
-  const rec = new MediaRecorder(out.captureStream(30), {mimeType:mime, videoBitsPerSecond:8e6});
+  const v = VS.el, k = out.width / VS.vw;
+  // Give slower devices two intervals per frame. Only do this if we can
+  // rebuild the MP4 timing table afterwards, otherwise record at 1×.
+  const rate = !normalSpeed && mime.startsWith('video/mp4') &&
+    typeof TrenoReader !== 'undefined' && typeof Mp4Muxer !== 'undefined' ? .5 : 1;
+  v.pause();
+  await seekFrame(v, 0);
+  const draw = t => {
+    ctx.drawImage(v, 0, 0, out.width, out.height);
+    drawOverlay(ctx, k, t, true);
+  };
+  draw(0);
+  const manual = typeof CanvasCaptureMediaStreamTrack !== 'undefined' &&
+      typeof CanvasCaptureMediaStreamTrack.prototype.requestFrame === 'function';
+  const stream = out.captureStream(manual ? 0 : 30);
+  const track = stream.getVideoTracks()[0];
   const chunks = [];
   let recErr = null;
-  rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
-  rec.onerror = e => { recErr = e.error || e; };
-  const stopped = new Promise(r => rec.onstop = r);
-  let started = false, n = 0;
-  const paint = videoFramePainter(out, ctx);
-  await playFrames(t => {
-    if (!started) { rec.start(500); started = true; }
-    paint();
-    drawOverlay(ctx, k, t, true);
-    n++;
-    return !recErr;
-  }, 1);
-  if (!started) throw new Error('видео не проигралось при записи');
-  rec.stop(); await stopped;
-  VS.badFrames = paint.bad;
-  if (recErr) throw new Error(recErr.message || recErr.name || 'ошибка записи');
+  try {
+    const rec = new MediaRecorder(stream, {mimeType:mime, videoBitsPerSecond:6e6});
+    rec.ondataavailable = e => { if (e.data?.size) chunks.push(e.data); };
+    const stopped = new Promise(r => rec.onstop = r);
+    await new Promise((resolve, reject) => {
+      let last = -1, done = false;
+      const finish = err => {
+        if (done) return;
+        done = true;
+        v.pause();
+        v.removeEventListener('ended', ended);
+        v.removeEventListener('error', failed);
+        if (rec.state !== 'inactive') rec.stop();
+        if (err) reject(err); else resolve();
+      };
+      const ended = () => finish();
+      const failed = () => finish(new Error('Ошибка воспроизведения'));
+      rec.onerror = e => { recErr = e.error || new Error('Ошибка записи'); finish(recErr); };
+      const step = (_, meta) => {
+        if (done) return;
+        try {
+          const t = meta ? meta.mediaTime : v.currentTime;
+          if (t - last >= 1/30 - .002) {
+            draw(t);
+            if (manual) track.requestFrame();
+            last = t;
+            const bar = document.getElementById('vexp');
+            if (bar) bar.style.width = Math.round(t / VS.dur * 100) + '%';
+          }
+          if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(step);
+          else requestAnimationFrame(step);
+        } catch(e) { finish(e); }
+      };
+      v.addEventListener('ended', ended);
+      v.addEventListener('error', failed);
+      v.playbackRate = rate;
+      rec.start();
+      step();
+      v.play().catch(finish);
+    });
+    await stopped;
+    if (recErr) throw recErr;
+  } finally { track.stop(); v.playbackRate = 1; }
   let blob = new Blob(chunks, {type:mime.split(';')[0]});
-  if (blob.size < 1000) throw new Error(`получился пустой файл (${blob.size} байт, кадров ${n})`);
-  // в WebM от MediaRecorder нет длительности — галерея показывает 0:00; дописываем её
-  if (blob.type === 'video/webm') blob = await fixWebmDuration(blob, VS.dur * 1000);
+  if (blob.size < 1000) throw new Error('Пустой файл');
+  if (blob.type === 'video/mp4') {
+    try { blob = await flattenRecording(blob, out.width, out.height, VS.dur, rate); }
+    catch(e) {
+      if (rate !== 1) return encodeRecorder(out, ctx, true);
+      if (e.message === 'Запись прервалась') throw e;
+    }
+  }
+  else blob = await fixWebmDuration(blob, VS.dur * 1000);
   return {blob, ext:blob.type === 'video/mp4' ? 'mp4' : 'webm'};
 }
 // вставить Duration в заголовок WebM (секция Segment → Info)
@@ -936,13 +1105,21 @@ async function saveBlob(blob, fname){
   // в APK — через системное окно «Сохранить как», кусками через мост
   if (window.AndroidBridge && AndroidBridge.beginFile) {
     if (!AndroidBridge.beginFile(fname, blob.type)) { toast('Не удалось сохранить'); return; }
-    const CH = 512 * 1024;
-    for (let i = 0; i < blob.size; i += CH) {
-      const b = new Uint8Array(await blob.slice(i, i + CH).arrayBuffer());
-      let s = ''; for (let j = 0; j < b.length; j += 8192) s += String.fromCharCode.apply(null, b.subarray(j, j + 8192));
-      if (!AndroidBridge.appendFile(btoa(s))) { toast('Не удалось сохранить'); return; }
+    try {
+      const CH = 256 * 1024;
+      for (let i = 0; i < blob.size; i += CH) {
+        const part = await blob.slice(i, i + CH).arrayBuffer();
+        const bytes = new Uint8Array(part);
+        let s = '';
+        for (let j = 0; j < bytes.length; j += 8192) s += String.fromCharCode.apply(null, bytes.subarray(j, j + 8192));
+        if (!AndroidBridge.appendFile(btoa(s))) throw new Error('Не удалось записать видео');
+        if (i % (CH * 4) === 0) await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      AndroidBridge.finishFile();
+    } catch(e) {
+      if (AndroidBridge.cancelFile) AndroidBridge.cancelFile();
+      throw e;
     }
-    AndroidBridge.finishFile();
     return;
   }
   // в браузере: показываем карточку с кнопками — «Поделиться» и скачивание работают только по нажатию
