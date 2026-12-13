@@ -1,8 +1,8 @@
 // Офлайн-кэш: после первого открытия приложение работает без интернета.
 // Сначала пробуем сеть (чтобы приходили обновления), без сети отдаём из кэша.
-const CACHE = 'powerlift-v26';
+const CACHE = 'powerlift-v27';
 const DL = 'powerlift-dl';   // последний сохранённый файл (видео или копия) — для скачивания по обычной ссылке
-const FILES = ['./', 'index.html', 'video.js', 'table.js', 'vendor/mp4-muxer.js', 'vendor/reader.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png'];
+const FILES = ['./', 'index.html', 'appearance.js', 'appearance.css', 'graphite.css', 'video.js', 'table.js', 'vendor/mp4-muxer.js', 'vendor/reader.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)));
@@ -12,7 +12,7 @@ self.addEventListener('install', e => {
 self.addEventListener('activate', e => {
   e.waitUntil(
     caches.keys()
-      .then(keys => Promise.all(keys.filter(k => k !== CACHE && k !== DL).map(k => caches.delete(k))))
+      .then(keys => Promise.all(keys.filter(k => k.startsWith('powerlift-v') && k !== CACHE).map(k => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });

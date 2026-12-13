@@ -758,21 +758,59 @@ async function exportVideo(){
     VS.exporting = false; render();
   }
 }
+// Пишем без увеличения. Уровень AVC зависит от числа блоков 16×16 за кадр
+// при частоте до 30 кадров/с, в том числе для вертикальных роликов.
+function exportSizes(w, h, seconds) {
+  const sizes = [];
+  for (const [edge, pixels] of [[3840,3840*2160],[1920,1920*1080],[1280,1280*720]]) {
+    const k = Math.min(1, edge / Math.max(w,h), Math.sqrt(pixels / (w*h)));
+    const width = Math.max(2, 2 * Math.round(w*k/2));
+    const height = Math.max(2, 2 * Math.round(h*k/2));
+    if (sizes.some(s => s.width === width && s.height === height)) continue;
+    const blocks = Math.ceil(width/16) * Math.ceil(height/16);
+    const level = blocks <= 3600 ? '1F' : blocks <= 8192 ? '28' : '33';
+    const target = Math.min(48e6, Math.max(6e6, width*height*8));
+    // Мультиплексор держит файл в памяти. Для длинных клипов экономим
+    // память, снижая сначала разрешение 4K, затем целевой битрейт.
+    const budget = 128 * 1024 * 1024 * 8 / seconds;
+    if (pixels > 1920*1080 && width*height > 1920*1080 && target > budget) continue;
+    const bitrate = Math.round(Math.min(target, Math.max(6e6,budget)));
+    sizes.push({width,height,level,bitrate});
+  }
+  return sizes;
+}
 async function saveVideoExport(){
   if (VS.showPlates) { await ensureSprite(); while (VS.spriteBusy) await new Promise(r => setTimeout(r, 50)); }
-  const k = Math.min(1, 1280 / Math.max(VS.vw, VS.vh));
+  const sizes = exportSizes(VS.vw, VS.vh, VS.dur);
   const out = document.createElement('canvas');
-  out.width = Math.round(VS.vw * k / 2) * 2; out.height = Math.round(VS.vh * k / 2) * 2;
   // Safari отдаёт кадры с холста для записи, только если холст есть на странице — держим его невидимым
   out.style.cssText = 'position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:.01;pointer-events:none;z-index:-1';
   document.body.appendChild(out);
-  const ctx = out.getContext('2d');
   const why = [];
-  const msg = e => (e && (e.message || e.name)) || String(e);
   let res = null;
-  try { res = await encodeMp4(out, ctx); } catch(e) { why.push('MP4: ' + msg(e)); }
-  if (!res) { try { res = await encodeRecorder(out, ctx); } catch(e) { why.push('запись: ' + msg(e)); } }
-  out.remove();
+  try {
+    for (const encode of [encodeMp4, encodeRecorder]) {
+      if (encode === encodeMp4 && typeof VideoEncoder === 'undefined') continue;
+      for (const size of sizes) {
+        // Запись в реальном времени на старых устройствах ограничиваем Full HD.
+        if (encode === encodeRecorder && Math.max(size.width,size.height) > 1920) continue;
+        out.width = size.width; out.height = size.height;
+        const ctx = out.getContext('2d');
+        if (!ctx) continue;
+        ctx.imageSmoothingQuality = 'high';
+        try {
+          res = await encode(out, ctx, size);
+          break;
+        } catch(e) {
+          why.push(size.width + '×' + size.height + ': ' + (e.message || String(e)));
+        }
+      }
+      if (res) break;
+    }
+  } finally {
+    out.remove();
+    out.width = out.height = 0;
+  }
   VS.exportError = '';
   if (res) await saveBlob(res.blob, `${(VS.name || 'podhod').replace(/[^\w.-]+/g, '_')}-traektoriya.${res.ext}`);
   else VS.exportError = 'Не получилось записать видео. ' + (why.join('; ') || 'причина неизвестна') + '. Пришлите, пожалуйста, скриншот этого сообщения.';
@@ -840,7 +878,7 @@ function seekFrame(v, t) {
   });
 }
 
-async function encodeMp4(out, ctx) {
+async function encodeMp4(out, ctx, size) {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined' || typeof Mp4Muxer === 'undefined')
     throw new Error('Нет кодировщика MP4');
   const v = VS.el;
@@ -848,25 +886,27 @@ async function encodeMp4(out, ctx) {
   const reader = await sourceReader(VS.file);
   try {
     if (reader) {
-      try { return await writeMp4(out, ctx, reader); }
+      try { return await writeMp4(out, ctx, reader, size); }
       catch(e) {
         if (!e.sourceFailed) throw e;
       }
     }
     // A phone can support a format in <video> but not in VideoDecoder (e.g. HEVC).
     // Seek on a paused player, so slow devices still produce every output frame.
-    return await writeMp4(out, ctx, null);
+    return await writeMp4(out, ctx, null, size);
   } finally {
     if (reader) reader.input.dispose();
   }
 }
 
-async function writeMp4(out, ctx, reader) {
+async function writeMp4(out, ctx, reader, {level,bitrate}) {
   const width = out.width, height = out.height, fps = reader ? reader.fps : 30;
   const clock = exportClock(VS.dur, fps);
   let cfg, codec;
-  for (const str of ['avc1.42E01F','avc1.42001F','avc1.4D0028','avc1.640028','vp09.00.40.08']) {
-    const conf = {codec:str, width, height, bitrate:6e6, framerate:fps, latencyMode:'quality'};
+  const codecs = ['42E0','4200','4D00','6400'].map(profile => 'avc1.' + profile + level);
+  codecs.push(level === '33' ? 'vp09.00.51.08' : 'vp09.00.41.08');
+  for (const str of codecs) {
+    const conf = {codec:str, width, height, bitrate, framerate:fps, latencyMode:'quality'};
     if (str.startsWith('avc')) conf.avc = {format:'avc'};
     try {
       if ((await VideoEncoder.isConfigSupported(conf)).supported) {
@@ -985,7 +1025,7 @@ async function flattenRecording(blob, width, height, seconds, rate) {
 }
 
 // Last resort for old WebViews without WebCodecs. Only capture completed draws.
-async function encodeRecorder(out, ctx, normalSpeed = false){
+async function encodeRecorder(out, ctx, size, normalSpeed = false){
   if (typeof MediaRecorder === 'undefined' || !out.captureStream) throw new Error('нет MediaRecorder');
   const types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
   const mime = types.find(t => MediaRecorder.isTypeSupported(t));
@@ -1009,7 +1049,7 @@ async function encodeRecorder(out, ctx, normalSpeed = false){
   const chunks = [];
   let recErr = null;
   try {
-    const rec = new MediaRecorder(stream, {mimeType:mime, videoBitsPerSecond:6e6});
+    const rec = new MediaRecorder(stream, {mimeType:mime, videoBitsPerSecond:Math.round(size.bitrate * rate)});
     rec.ondataavailable = e => { if (e.data?.size) chunks.push(e.data); };
     const stopped = new Promise(r => rec.onstop = r);
     await new Promise((resolve, reject) => {
@@ -1056,7 +1096,7 @@ async function encodeRecorder(out, ctx, normalSpeed = false){
   if (blob.type === 'video/mp4') {
     try { blob = await flattenRecording(blob, out.width, out.height, VS.dur, rate); }
     catch(e) {
-      if (rate !== 1) return encodeRecorder(out, ctx, true);
+      if (rate !== 1) return encodeRecorder(out, ctx, size, true);
       if (e.message === 'Запись прервалась') throw e;
     }
   }
